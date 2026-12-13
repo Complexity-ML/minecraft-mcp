@@ -16,6 +16,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "mineflayer": "https://github.com/Complexity-ML/mineflayer-26.2/releases/download/complexity-26.2.3/mineflayer-complexity-26.2.3.tgz",
     "mineflayer-pathfinder": "2.4.5",
+    "prismarine-windows": "2.10.0",
     "vec3": "0.2.0",
     "zod": "^4.6.7"
   },

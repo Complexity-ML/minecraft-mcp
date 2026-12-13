@@ -10,6 +10,7 @@ import { timingSafeEqual } from "node:crypto";
 import mineflayer from "mineflayer";
 import pathfinderModule from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
+import prismarineWindows from "prismarine-windows";
 
 const { pathfinder, Movements, goals } = pathfinderModule;
 const PORT = Number(process.env.PORT ?? 8095);
@@ -36,6 +37,7 @@ async function botFor(s) {
   const bot = mineflayer.createBot({ host: s.hote, port: s.port, username: s.nom, auth: "offline", version: VERSION });
   bot.loadPlugin(pathfinder);
   bot.commandTree = null;
+  fixWindowTypes(bot);
   bot._client.on("declare_commands", (packet) => { bot.commandTree = packet; });
   const entry = { bot, ready: false };
   entry.pending = new Promise((resolve, reject) => {
@@ -131,6 +133,48 @@ async function mine(bot, args) {
   return { mine: done, bloc: name, position: pos(bot.entity.position) };
 }
 
+/**
+ * Fenêtres (établi, four, coffre) : en 26.x les numéros de type peuvent ne plus correspondre à ceux
+ * que connaît prismarine-windows, et la fenêtre ne s'ouvre jamais côté bot. Le titre, lui, est fiable :
+ * on corrige le type d'après lui avant que mineflayer ne lise le paquet.
+ */
+const WINDOW_BY_TITLE = [
+  ["container.crafting", "minecraft:crafting"], ["container.furnace", "minecraft:furnace"],
+  ["container.blast_furnace", "minecraft:blast_furnace"], ["container.smoker", "minecraft:smoker"],
+  ["container.chestDouble", "minecraft:generic_9x6"], ["container.chest", "minecraft:generic_9x3"],
+  ["container.barrel", "minecraft:generic_9x3"], ["container.enderchest", "minecraft:generic_9x3"],
+];
+function fixWindowTypes(bot) {
+  bot._client.prependListener("open_window", (packet) => {
+    const title = JSON.stringify(packet.windowTitle ?? "");
+    bot.lastWindow = { type: packet.inventoryType, titre: title.slice(0, 120) };
+    const hit = WINDOW_BY_TITLE.find(([key]) => title.includes(key));
+    if (!hit) return;
+    const known = bot.registry && windowsFor(bot)[hit[1]];
+    if (known && packet.inventoryType !== known.type) packet.inventoryType = known.type;
+  });
+}
+let windowTable;
+function windowsFor(bot) { return (windowTable ??= prismarineWindows(bot.registry).windows); }
+
+/** Fabrique, à l'établi si la recette l'exige : s'en approcher, le regarder, puis réessayer une fois si la fenêtre ne s'ouvre pas. */
+async function craftAt(bot, recipe, times, table) {
+  if (!recipe.requiresTable) return within(bot.craft(recipe, times, null), 30_000, "Fabrication trop longue");
+  if (!table) throw new Failure("Il faut un établi");
+  let last;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await goTo(bot, new goals.GoalLookAtBlock(table.position, bot.world, { reach: 3 }), 30_000);
+    await bot.lookAt(table.position.offset(0.5, 0.5, 0.5), true);
+    try { return await within(bot.craft(recipe, times, table), 30_000, "Fabrication trop longue"); }
+    catch (e) {
+      last = e;
+      bot.closeWindow?.(bot.currentWindow);
+      await sleep(500);
+    }
+  }
+  throw new Failure(`L'établi ne s'ouvre pas (${last?.message ?? "inconnu"} ; dernière fenêtre reçue : ${JSON.stringify(bot.lastWindow ?? null)})`);
+}
+
 async function craft(bot, args) {
   const name = itemName(text(args, "objet"));
   const count = args.nombre === undefined || args.nombre === "" ? 1 : num(args, "nombre", 1, 64);
@@ -148,8 +192,173 @@ async function craft(bot, args) {
     throw new Failure(`Ingrédients manquants pour ${name}`);
   }
   const times = Math.ceil(count / recipe.result.count);
-  await within(bot.craft(recipe, times, recipe.requiresTable ? table : null), 30_000, "Fabrication trop longue");
+  await craftAt(bot, recipe, times, recipe.requiresTable ? table : null);
   return { fabrique: times * recipe.result.count, objet: name };
+}
+
+// ——— Obtenir : un objectif, le bot trouve seul le chemin (explorer, récolter, fabriquer). ———
+
+const OBTAIN_MS = 130_000;
+const count = (bot, name) => bot.inventory.items().filter((i) => i.name === name).reduce((n, i) => n + i.count, 0);
+
+/** Blocs qui donnent cet objet quand on les casse (ex. cobblestone ← stone), le bloc lui-même d'abord. */
+function sources(bot, itemName) {
+  const item = bot.registry.itemsByName[itemName];
+  if (!item) return [];
+  const list = Object.values(bot.registry.blocks).filter((b) => b.drops?.includes(item.id) && b.diggable && !/spawner|infested|budding/.test(b.name) || (b.name === itemName && b.diggable));
+  return [...new Set(list)].sort((a, b) => (a.name === itemName ? -1 : 0) - (b.name === itemName ? -1 : 0));
+}
+
+/** Pas assez proche : marcher 40 blocs dans une direction nouvelle, puis chercher à nouveau. */
+async function explore(bot, round) {
+  const angle = (round * 2.4) % (2 * Math.PI);
+  const p = bot.entity.position;
+  const goal = new goals.GoalXZ(Math.round(p.x + Math.cos(angle) * 40), Math.round(p.z + Math.sin(angle) * 40));
+  await within(bot.pathfinder.goto(goal), 40_000, "exploration trop longue").catch(() => bot.pathfinder.stop());
+}
+
+/** Exécute une étape ; si un ennemi l'a interrompue, attend la fin du réflexe et dit de recommencer. */
+async function step(bot, fn) {
+  try { await fn(); return true; }
+  catch (e) {
+    if (bot.reflex) { await bot.reflex; return false; }
+    if (e instanceof Failure) throw e;
+    return false;
+  }
+}
+
+/** Récolte `wanted` exemplaires de l'objet en cassant ses blocs sources (avec le bon outil, en explorant). */
+async function gather(bot, itemName, wanted, ctx) {
+  const blocks = sources(bot, itemName);
+  if (!blocks.length) throw new Failure(`Je ne sais pas où trouver ${itemName}`);
+  const ids = blocks.map((b) => b.id);
+  let round = 0;
+  while (count(bot, itemName) < wanted) {
+    if (Date.now() > ctx.deadline) return;
+    const at = bot.findBlock({ matching: ids, maxDistance: 64 });
+    if (!at) {
+      if (round >= 8) throw new Failure(`Aucun bloc pour ${itemName} trouvé après exploration`);
+      ctx.log.push(`explore pour trouver ${itemName}`);
+      await explore(bot, round++); continue;
+    }
+    // Il faut un outil (ex. pioche pour la pierre) : l'obtenir d'abord.
+    if (at.harvestTools && !Object.keys(at.harvestTools).some((id) => count(bot, bot.registry.items[id].name) > 0)) {
+      const tool = Object.keys(at.harvestTools).map((id) => bot.registry.items[id].name).sort((a, b) => TIERS.indexOf(b.split("_")[0]) - TIERS.indexOf(a.split("_")[0]))[0];
+      ctx.log.push(`il faut ${tool} pour ${at.name}`);
+      await obtainItem(bot, tool, 1, ctx);
+      continue;
+    }
+    await step(bot, async () => {
+      await goTo(bot, new goals.GoalLookAtBlock(at.position, bot.world), 45_000);
+      const tool = bot.pathfinder.bestHarvestTool(at);
+      if (tool) await bot.equip(tool, "hand");
+      await within(bot.dig(at), 30_000, "Minage trop long");
+      // Ramasser ce qui est tombé.
+      await within(bot.pathfinder.goto(new goals.GoalNear(at.position.x, at.position.y, at.position.z, 0)), 5_000, "ramassage").catch(() => {});
+      await sleep(400);
+    });
+  }
+  ctx.log.push(`récolté ${itemName} (${count(bot, itemName)})`);
+}
+
+/** Établi à moins de 32 blocs, sinon en fabrique un et le pose à côté. */
+async function tableNear(bot, ctx) {
+  const id = bot.registry.blocksByName.crafting_table.id;
+  let table = bot.findBlock({ matching: id, maxDistance: 32 });
+  if (table) return table;
+  await obtainItem(bot, "crafting_table", 1, ctx);
+  const item = bot.inventory.items().find((i) => i.name === "crafting_table");
+  await bot.equip(item, "hand");
+  const below = bot.findBlock({ matching: (b) => b && b.boundingBox === "block", maxDistance: 4,
+    useExtraInfo: (b) => { const up = bot.blockAt(b.position.offset(0, 1, 0)); return up?.name === "air" && b.position.distanceTo(bot.entity.position.floored()) >= 1.5; } });
+  if (!below) throw new Failure("Pas de place pour poser l'établi");
+  await bot.placeBlock(below, new Vec3(0, 1, 0));
+  ctx.log.push("établi posé");
+  return bot.findBlock({ matching: id, maxDistance: 6 });
+}
+
+/** Fabrique `wanted` objets : choisit la recette la plus facile, obtient les ingrédients, puis fabrique. */
+async function craftItem(bot, itemName, wanted, ctx) {
+  const item = bot.registry.itemsByName[itemName];
+  const recipes = bot.recipesAll(item.id, null, true);
+  if (!recipes.length) return false;
+  // Recette dont on a déjà le plus d'ingrédients.
+  const score = (r) => r.delta.filter((d) => d.count < 0).reduce((n, d) => n + Math.min(count(bot, bot.registry.items[d.id].name), -d.count), 0);
+  const recipe = recipes.sort((a, b) => score(b) - score(a))[0];
+  const times = Math.ceil((wanted - count(bot, itemName)) / recipe.result.count);
+  for (const d of recipe.delta.filter((x) => x.count < 0)) {
+    await obtainItem(bot, bot.registry.items[d.id].name, -d.count * times, ctx);
+  }
+  const table = recipe.requiresTable ? await tableNear(bot, ctx) : null;
+  const ready = bot.recipesFor(item.id, null, 1, table)[0];
+  if (!ready) throw new Failure(`Ingrédients réunis mais recette de ${itemName} introuvable`);
+  await craftAt(bot, ready, times, table);
+  ctx.log.push(`fabriqué ${itemName} ×${times * ready.result.count}`);
+  return true;
+}
+
+/** Obtient l'objet : déjà là, sinon fabrication si une recette existe, sinon récolte. */
+async function obtainItem(bot, itemName, wanted, ctx, depth = 0) {
+  if (count(bot, itemName) >= wanted) return;
+  if (Date.now() > ctx.deadline) return;
+  if (++ctx.depth > 40 || depth > 8) throw new Failure("Objectif trop compliqué");
+  if (!bot.registry.itemsByName[itemName]) throw new Failure(`Objet inconnu : ${itemName}`);
+  const mined = sources(bot, itemName);
+  // Les matières premières (bois, pierre, terre…) se récoltent ; le reste se fabrique.
+  if (mined.length && (mined[0].name === itemName || !bot.recipesAll(bot.registry.itemsByName[itemName].id, null, true).length)) return gather(bot, itemName, wanted, ctx);
+  if (await craftItem(bot, itemName, wanted, ctx)) return;
+  if (mined.length) return gather(bot, itemName, wanted, ctx);
+  throw new Failure(`Je ne sais ni récolter ni fabriquer ${itemName}`);
+}
+
+async function obtain(bot, args) {
+  const name = itemName(text(args, "objet"));
+  const wanted = args.nombre === undefined || args.nombre === "" ? 1 : num(args, "nombre", 1, 64);
+  const ctx = { deadline: Date.now() + OBTAIN_MS, log: [], depth: 0 };
+  bot.busy = true;
+  try { await obtainItem(bot, name, wanted, ctx); }
+  finally { bot.busy = false; }
+  const have = count(bot, name);
+  if (have < wanted) throw new Failure(`En cours : ${name} ${have}/${wanted} après ${OBTAIN_MS / 1000} s. Relancez la carte, il reprend où il en est. Étapes : ${ctx.log.slice(-6).join(" ; ")}`);
+  return { objet: name, nombre: have, etapes: ctx.log };
+}
+
+// ——— Pilote : la boucle vertueuse. Observer, choisir l'objectif suivant, le faire, vérifier, retenir. ———
+
+/** Progression de survie, dans l'ordre. Un objectif atteint est sauté ; un objectif raté deux fois attend 5 min. */
+const PROGRESSION = [
+  ["wooden_pickaxe", 1], ["crafting_table", 1], ["stone_pickaxe", 1], ["stone_sword", 1], ["stone_axe", 1],
+  ["furnace", 1], ["coal", 8], ["torch", 16], ["cobblestone", 64], ["raw_iron", 6],
+];
+
+async function pilot(bot) {
+  const memory = (bot.pilotMemory ??= { tour: 0, echecs: {}, reussis: [] });
+  memory.tour++;
+  const now = Date.now();
+  const next = PROGRESSION.find(([name, n]) => count(bot, name) < n && !((memory.echecs[name]?.jusqua ?? 0) > now));
+  if (!next) {
+    await explore(bot, memory.tour);
+    return { tour: memory.tour, objectif: "explorer", reussi: true, etapes: ["progression terminée, exploration"], position: pos(bot.entity.position) };
+  }
+  const [name, n] = next;
+  let error = null, steps = [];
+  try { steps = (await obtain(bot, { objet: name, nombre: n })).etapes; }
+  catch (e) { error = e.message; }
+  // Vérifier sur l'inventaire réel, pas sur ce que l'action a dit.
+  const ok = count(bot, name) >= n;
+  if (ok) { memory.reussis.push(name); delete memory.echecs[name]; }
+  else {
+    const f = (memory.echecs[name] ??= { fois: 0 });
+    f.fois++;
+    f.derniere = error;
+    if (f.fois >= 2) f.jusqua = now + 5 * 60_000;
+  }
+  const after = PROGRESSION.find(([nm, k]) => count(bot, nm) < k && !((memory.echecs[nm]?.jusqua ?? 0) > Date.now()));
+  return {
+    tour: memory.tour, objectif: `${name} ×${n}`, reussi: ok, avance: `${count(bot, name)}/${n}`,
+    erreur: ok ? null : error, etapes: steps, prochain: after ? `${after[0]} ×${after[1]}` : "explorer",
+    vie: Math.round(bot.health), faim: bot.food, dernier_reflexe: bot.lastInstinct ?? null,
+  };
 }
 
 /** Ennemi le plus proche à moins de `range` blocs. */
@@ -304,6 +513,8 @@ async function act(bot, op, args) {
     }
     case "mine": return mine(bot, args);
     case "craft": return craft(bot, args);
+    case "obtain": return obtain(bot, args);
+    case "pilot": return pilot(bot);
     case "clic_gauche": return leftClick(bot);
     case "clic_droit": return rightClick(bot);
     case "objet_en_main": return slot(bot, args);
@@ -455,6 +666,10 @@ const TOOLS = [
     { bloc: z.string(), nombre: value.optional() }, false, "mine"],
   ["fabriquer", "Fabriquer", "Le bot fabrique un objet (ex. wooden_pickaxe) avec son inventaire, à l'établi s'il en faut un. Si un ennemi approche, il se défend ou fuit, puis reprend.",
     { objet: z.string(), nombre: value.optional() }, false, "craft"],
+  ["obtenir", "Obtenir", "Objectif : le bot obtient seul l'objet (ex. wooden_pickaxe, 1). Il explore, récolte, fabrique l'établi et les outils nécessaires, se défend en route. Au-delà de 130 s, la carte échoue avec sa progression ; relancée, elle reprend où il en est.",
+    { objet: z.string(), nombre: value.optional() }, false, "obtain"],
+  ["pilote", "Pilote (un tour)", "Boucle autonome, un tour : le bot regarde où il en est, choisit l'objectif suivant de sa progression de survie (pioche en bois, établi, outils en pierre, four, charbon, torches, fer…), le réalise, vérifie sur son inventaire et retient les échecs pour passer à autre chose. À mettre dans une Boucle pour qu'il continue tout seul. Ne lève pas d'erreur sur un objectif raté : le rapport le dit.",
+    {}, false, "pilot"],
   ["parler", "Parler", "Le bot écrit un message dans le chat du jeu.", { message: z.string() }, false, "chat"],
   ["stop", "Stop", "Arrête tout de suite ce que fait le bot.", {}, true, "stop"],
   // La souris du joueur.

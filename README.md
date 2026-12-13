@@ -2,7 +2,7 @@
 
 Un serveur MCP qui fait jouer un bot dans un serveur Minecraft Java 26.2 (mode hors ligne).
 Ses outils : les touches et la souris du joueur, Observer, Aller à, Miner, Fabriquer, Parler, Stop,
-et une commande « /… » par commande que le serveur autorise au bot. Le bot évite les incidents : arme en main quand un ennemi est en vue, combat s'il peut gagner, fuite sinon (toujours devant un creeper), repas avant d'avoir faim, chemins prudents (pas de lave, pas de grande chute) ; l'action reprend ensuite.
+la carte Obtenir (un objectif, le bot trouve seul le chemin), le Pilote (un tour de boucle autonome : objectif suivant, réalisation, vérification), et une commande « /… » par commande que le serveur autorise au bot. Le bot évite les incidents : arme en main quand un ennemi est en vue, combat s'il peut gagner, fuite sinon (toujours devant un creeper), repas avant d'avoir faim, chemins prudents (pas de lave, pas de grande chute) ; l'action reprend ensuite.
 
 ## Lancer
 
