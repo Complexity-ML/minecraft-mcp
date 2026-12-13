@@ -11,6 +11,9 @@ import mineflayer from "mineflayer";
 import pathfinderModule from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import prismarineWindows from "prismarine-windows";
+import { readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const { pathfinder, Movements, goals } = pathfinderModule;
 const PORT = Number(process.env.PORT ?? 8095);
@@ -59,7 +62,9 @@ async function botFor(s) {
     bot.once("error", (e) => { clearTimeout(timer); reject(new Failure(`serveur Minecraft ${s.hote}:${s.port} injoignable (${e.code ?? e.message})`)); });
   });
   entry.pending.catch(() => bots.delete(k));
-  bot.on("end", () => bots.delete(k));
+  bot.on("end", (reason) => { console.log(`bot déconnecté (${reason})`); bots.delete(k); });
+  bot.on("kicked", (reason) => console.log("bot expulsé :", JSON.stringify(reason).slice(0, 300)));
+  bot.on("error", (e) => console.error("erreur du bot :", e.message));
   bots.set(k, entry);
   return entry.pending;
 }
@@ -268,6 +273,7 @@ async function tableNear(bot, ctx) {
   if (table) return table;
   await obtainItem(bot, "crafting_table", 1, ctx);
   const item = bot.inventory.items().find((i) => i.name === "crafting_table");
+  if (!item) throw new Failure("Établi fabriqué mais introuvable dans l'inventaire");
   await bot.equip(item, "hand");
   const below = bot.findBlock({ matching: (b) => b && b.boundingBox === "block", maxDistance: 4,
     useExtraInfo: (b) => { const up = bot.blockAt(b.position.offset(0, 1, 0)); return up?.name === "air" && b.position.distanceTo(bot.entity.position.floored()) >= 1.5; } });
@@ -280,11 +286,21 @@ async function tableNear(bot, ctx) {
 /** Fabrique `wanted` objets : choisit la recette la plus facile, obtient les ingrédients, puis fabrique. */
 async function craftItem(bot, itemName, wanted, ctx) {
   const item = bot.registry.itemsByName[itemName];
-  const recipes = bot.recipesAll(item.id, null, true);
+  const recipes = usefulRecipes(bot, itemName, ctx);
   if (!recipes.length) return false;
-  // Recette dont on a déjà le plus d'ingrédients.
-  const score = (r) => r.delta.filter((d) => d.count < 0).reduce((n, d) => n + Math.min(count(bot, bot.registry.items[d.id].name), -d.count), 0);
-  const recipe = recipes.sort((a, b) => score(b) - score(a))[0];
+  // Recette dont on a déjà le plus d'ingrédients, puis dont la matière est la plus proche
+  // (planches de chêne si des chênes sont autour, pas de cerisier introuvable).
+  const near = (name) => {
+    const raw = [name, name.replace(/_planks$/, "_log"), name.replace(/_planks$/, "_stem")];
+    const ids = raw.flatMap((n) => sources(bot, n).map((b) => b.id));
+    return ids.length && bot.findBlock({ matching: ids, maxDistance: 48 }) ? 1 : 0;
+  };
+  const score = (r) => r.delta.filter((d) => d.count < 0).reduce((n, d) => {
+    const name = bot.registry.items[d.id].name;
+    return n + 10 * Math.min(count(bot, name), -d.count) + near(name);
+  }, 0);
+  const scored = recipes.map((r) => [score(r), r]).sort((a, b) => b[0] - a[0]);
+  const recipe = scored[0][1];
   const times = Math.ceil((wanted - count(bot, itemName)) / recipe.result.count);
   for (const d of recipe.delta.filter((x) => x.count < 0)) {
     await obtainItem(bot, bot.registry.items[d.id].name, -d.count * times, ctx);
@@ -298,25 +314,42 @@ async function craftItem(bot, itemName, wanted, ctx) {
 }
 
 /** Obtient l'objet : déjà là, sinon fabrication si une recette existe, sinon récolte. */
-async function obtainItem(bot, itemName, wanted, ctx, depth = 0) {
+class OutOfTime extends Failure {}
+
+/** Recettes utiles : on écarte celles qui repassent par un bloc de stockage (coal ← coal_block) ou par l'objet en cours. */
+export function usefulRecipes(bot, itemName, ctx) {
+  const item = bot.registry.itemsByName[itemName];
+  return bot.recipesAll(item.id, null, true).filter((r) => r.delta.filter((d) => d.count < 0).every((d) => {
+    const n = bot.registry.items[d.id]?.name;
+    return n && !n.endsWith("_block") && !n.endsWith("_nugget") && !ctx.stack.includes(n);
+  }));
+}
+
+/** Obtient l'objet : déjà là ; sinon fabrication s'il a une vraie recette (planches ← bûches) ; sinon récolte. */
+async function obtainItem(bot, itemName, wanted, ctx) {
   if (count(bot, itemName) >= wanted) return;
-  if (Date.now() > ctx.deadline) return;
-  if (++ctx.depth > 40 || depth > 8) throw new Failure("Objectif trop compliqué");
+  if (Date.now() > ctx.deadline) throw new OutOfTime(`temps écoulé en cherchant ${itemName}`);
+  if (++ctx.depth > 60 || ctx.stack.length > 8) throw new Failure("Objectif trop compliqué");
   if (!bot.registry.itemsByName[itemName]) throw new Failure(`Objet inconnu : ${itemName}`);
-  const mined = sources(bot, itemName);
-  // Les matières premières (bois, pierre, terre…) se récoltent ; le reste se fabrique.
-  if (mined.length && (mined[0].name === itemName || !bot.recipesAll(bot.registry.itemsByName[itemName].id, null, true).length)) return gather(bot, itemName, wanted, ctx);
-  if (await craftItem(bot, itemName, wanted, ctx)) return;
-  if (mined.length) return gather(bot, itemName, wanted, ctx);
-  throw new Failure(`Je ne sais ni récolter ni fabriquer ${itemName}`);
+  ctx.stack.push(itemName);
+  try {
+    if (usefulRecipes(bot, itemName, ctx).length) await craftItem(bot, itemName, wanted, ctx);
+    else if (sources(bot, itemName).length) await gather(bot, itemName, wanted, ctx);
+    else throw new Failure(`Je ne sais ni récolter ni fabriquer ${itemName}`);
+  } finally { ctx.stack.pop(); }
+  if (count(bot, itemName) < wanted) {
+    if (Date.now() > ctx.deadline) throw new OutOfTime(`temps écoulé : ${itemName} ${count(bot, itemName)}/${wanted}`);
+    throw new Failure(`${itemName} : ${count(bot, itemName)}/${wanted} seulement`);
+  }
 }
 
 async function obtain(bot, args) {
   const name = itemName(text(args, "objet"));
   const wanted = args.nombre === undefined || args.nombre === "" ? 1 : num(args, "nombre", 1, 64);
-  const ctx = { deadline: Date.now() + OBTAIN_MS, log: [], depth: 0 };
+  const ctx = { deadline: Date.now() + OBTAIN_MS, log: [], depth: 0, stack: [] };
   bot.busy = true;
   try { await obtainItem(bot, name, wanted, ctx); }
+  catch (e) { if (!(e instanceof OutOfTime)) throw new Failure(`${e.message}. Étapes : ${ctx.log.slice(-6).join(" ; ") || "aucune"}`); }
   finally { bot.busy = false; }
   const have = count(bot, name);
   if (have < wanted) throw new Failure(`En cours : ${name} ${have}/${wanted} après ${OBTAIN_MS / 1000} s. Relancez la carte, il reprend où il en est. Étapes : ${ctx.log.slice(-6).join(" ; ")}`);
@@ -331,13 +364,28 @@ const PROGRESSION = [
   ["furnace", 1], ["coal", 8], ["torch", 16], ["cobblestone", 64], ["raw_iron", 6],
 ];
 
+/** Mémoire du pilote : gardée hors du bot (survit à une reconnexion) et sur disque (survit à un redémarrage). */
+const MEMORY_FILE = process.env.MINECRAFT_MEMORY_FILE ?? join(tmpdir(), "minecraft-mcp-pilote.json");
+let pilotMemory;
+function loadMemory() {
+  if (pilotMemory) return pilotMemory;
+  try { pilotMemory = JSON.parse(readFileSync(MEMORY_FILE, "utf8")); } catch { pilotMemory = null; }
+  if (!pilotMemory || typeof pilotMemory !== "object") pilotMemory = { tour: 0, echecs: {}, reussis: [] };
+  return pilotMemory;
+}
+function saveMemory() {
+  try { pilotMemory.reussis = pilotMemory.reussis.slice(-50); writeFileSync(MEMORY_FILE, JSON.stringify(pilotMemory)); }
+  catch (e) { console.error("mémoire du pilote non enregistrée :", e.message); }
+}
+
 async function pilot(bot) {
-  const memory = (bot.pilotMemory ??= { tour: 0, echecs: {}, reussis: [] });
+  const memory = loadMemory();
   memory.tour++;
   const now = Date.now();
   const next = PROGRESSION.find(([name, n]) => count(bot, name) < n && !((memory.echecs[name]?.jusqua ?? 0) > now));
   if (!next) {
     await explore(bot, memory.tour);
+    saveMemory();
     return { tour: memory.tour, objectif: "explorer", reussi: true, etapes: ["progression terminée, exploration"], position: pos(bot.entity.position) };
   }
   const [name, n] = next;
@@ -353,6 +401,7 @@ async function pilot(bot) {
     f.derniere = error;
     if (f.fois >= 2) f.jusqua = now + 5 * 60_000;
   }
+  saveMemory();
   const after = PROGRESSION.find(([nm, k]) => count(bot, nm) < k && !((memory.echecs[nm]?.jusqua ?? 0) > Date.now()));
   return {
     tour: memory.tour, objectif: `${name} ×${n}`, reussi: ok, avance: `${count(bot, name)}/${n}`,
@@ -749,6 +798,10 @@ export const app = http.createServer(async (req, res) => {
     if (!res.headersSent) send(res, 500, { erreur: e.message });
   }
 });
+
+// Une erreur oubliée dans un événement du bot ne doit pas tuer le serveur (et le bot avec).
+process.on("unhandledRejection", (e) => console.error("promesse rejetée non gérée :", e?.stack ?? e));
+process.on("uncaughtException", (e) => console.error("exception non gérée :", e?.stack ?? e));
 
 if (process.argv[1]?.endsWith("server.mjs")) {
   app.listen(PORT, "0.0.0.0", () => console.log(`Connecteur Minecraft (MCP) prêt sur le port ${PORT}, bot ${SERVER.nom} → ${SERVER.hote}:${SERVER.port} (Minecraft ${VERSION})`));

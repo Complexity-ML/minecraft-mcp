@@ -46,3 +46,17 @@ test("combattre seulement s'il peut gagner", () => {
   assert.equal(canWin(fakeBot(20, ["diamond_sword"]), { ...zombie, name: "creeper" }), false, "jamais un creeper");
   assert.equal(canWin(fakeBot(20, ["diamond_sword"], ["zombie", "skeleton"]), zombie), false, "pas contre un groupe");
 });
+
+const { usefulRecipes } = await import("./server.mjs");
+test("recettes utiles : planches depuis les bûches, mais pas le charbon depuis un bloc de charbon", async () => {
+  const registry = (await import("prismarine-registry")).default("26.2");
+  const Recipe = (await import("prismarine-recipe")).default(registry).Recipe;
+  const bot = { registry, recipesAll: (id) => Recipe.find(id, null) };
+  const ctx = { stack: [] };
+  const planks = usefulRecipes(bot, "oak_planks", ctx);
+  assert.ok(planks.length > 0);
+  assert.ok(planks.some((r) => r.delta.some((d) => registry.items[d.id].name === "oak_log")));
+  assert.equal(usefulRecipes(bot, "coal", ctx).length, 0);
+  assert.equal(usefulRecipes(bot, "raw_iron", ctx).length, 0);
+  assert.ok(usefulRecipes(bot, "wooden_pickaxe", ctx).length > 0);
+});
