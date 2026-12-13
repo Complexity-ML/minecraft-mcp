@@ -13,3 +13,7 @@ docker run -p 8095:8095 -e MINECRAFT_MCP_KEY=$(openssl rand -hex 24) \
 ```
 
 Adresse MCP : `http://<hôte>:8095/mcp`, avec la clé en `Authorization: Bearer <clé>` ou `?key=<clé>`.
+
+## Licence
+
+MIT

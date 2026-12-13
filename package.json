@@ -2,6 +2,7 @@
   "name": "minecraft-mcp",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Connecteur Minecraft : un serveur MCP qui fait jouer un bot mineflayer 26.2.",
   "engines": {
