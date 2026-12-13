@@ -1,0 +1,24 @@
+{
+  "name": "minecraft-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Connecteur Minecraft : un serveur MCP qui fait jouer un bot mineflayer 26.2.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "mineflayer": "https://github.com/Complexity-ML/mineflayer-26.2/releases/download/complexity-26.2.3/mineflayer-complexity-26.2.3.tgz",
+    "mineflayer-pathfinder": "2.4.5",
+    "vec3": "0.2.0",
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "uuid": "11.1.1"
+  }
+}

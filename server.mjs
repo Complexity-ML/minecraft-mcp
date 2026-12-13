@@ -1,0 +1,420 @@
+// Connecteur Minecraft : un serveur MCP (Streamable HTTP, sans session) qui fait jouer un bot.
+// POST /mcp avec la clé (en-tête « Authorization: Bearer <clé> » ou paramètre ?key=<clé>).
+// Tout client MCP peut le brancher : Plateau, Claude, ChatGPT…
+// Le bot est créé au premier appel et reste connecté.
+import http from "node:http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { timingSafeEqual } from "node:crypto";
+import mineflayer from "mineflayer";
+import pathfinderModule from "mineflayer-pathfinder";
+import { Vec3 } from "vec3";
+
+const { pathfinder, Movements, goals } = pathfinderModule;
+const PORT = Number(process.env.PORT ?? 8095);
+const TOKEN = process.env.MINECRAFT_MCP_KEY ?? "";
+const VERSION = process.env.MINECRAFT_VERSION ?? "26.2";
+const SERVER = {
+  hote: process.env.MINECRAFT_HOST ?? "minecraft",
+  port: Number(process.env.MINECRAFT_PORT ?? 25565),
+  nom: process.env.MINECRAFT_BOT ?? "PlateauBot",
+};
+if (TOKEN.length < 16) { console.error("MINECRAFT_MCP_KEY (16 caractères ou plus) est requis"); process.exit(1); }
+
+class Failure extends Error {}
+const bots = new Map();
+
+function key(s) { return `${s.hote}:${s.port}:${s.nom}`; }
+
+/** Bot connecté pour ce serveur (créé si besoin), prêt à jouer. */
+async function botFor(s) {
+  const k = key(s);
+  const known = bots.get(k);
+  if (known?.ready) return known.bot;
+  if (known?.pending) return known.pending;
+  const bot = mineflayer.createBot({ host: s.hote, port: s.port, username: s.nom, auth: "offline", version: VERSION });
+  bot.loadPlugin(pathfinder);
+  bot.commandTree = null;
+  bot._client.on("declare_commands", (packet) => { bot.commandTree = packet; });
+  const entry = { bot, ready: false };
+  entry.pending = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { bot.quit(); reject(new Failure("Le serveur Minecraft ne répond pas (30 s)")); }, 30_000);
+    bot.once("spawn", () => {
+      clearTimeout(timer);
+      const moves = new Movements(bot);
+      moves.canDig = true;
+      moves.allow1by1towers = false;
+      bot.pathfinder.setMovements(moves);
+      entry.ready = true;
+      resolve(bot);
+    });
+    bot.once("kicked", (reason) => { clearTimeout(timer); reject(new Failure("Refusé par le serveur : " + JSON.stringify(reason).slice(0, 200))); });
+    bot.once("error", (e) => { clearTimeout(timer); reject(new Failure(`serveur Minecraft ${s.hote}:${s.port} injoignable (${e.code ?? e.message})`)); });
+  });
+  entry.pending.catch(() => bots.delete(k));
+  bot.on("end", () => bots.delete(k));
+  bots.set(k, entry);
+  return entry.pending;
+}
+
+function within(promise, ms, label) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Failure(label)), ms); })]).finally(() => clearTimeout(timer));
+}
+
+function num(args, k, min = -30_000_000, max = 30_000_000) {
+  const v = Number(args[k]);
+  if (!Number.isFinite(v) || v < min || v > max) throw new Failure(`Champ « ${k} » : nombre attendu`);
+  return v;
+}
+function text(args, k) {
+  const v = args[k];
+  if (typeof v !== "string" || !v.trim()) throw new Failure(`Champ « ${k} » manquant`);
+  return v.trim();
+}
+/** « chêne », « oak_log » ou « minecraft:oak_log » → identifiant Minecraft. */
+function itemName(raw) { return raw.toLowerCase().replace(/^minecraft:/, "").trim().replace(/\s+/g, "_"); }
+
+function pos(p) { return { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }; }
+
+function observe(bot) {
+  const me = bot.entity.position;
+  const inventory = new Map();
+  for (const i of bot.inventory.items()) inventory.set(i.name, (inventory.get(i.name) ?? 0) + i.count);
+  const players = Object.values(bot.players).filter((p) => p.entity && p.username !== bot.username)
+    .map((p) => ({ nom: p.username, distance: Math.round(p.entity.position.distanceTo(me)) }));
+  const nearby = new Map();
+  for (const p of bot.findBlocks({ matching: (b) => b && b.name !== "air" && /log|ore|crafting_table|chest|furnace/.test(b.name), maxDistance: 16, count: 400 })) {
+    const name = bot.blockAt(p)?.name;
+    if (name) nearby.set(name, (nearby.get(name) ?? 0) + 1);
+  }
+  const hostile = Object.values(bot.entities).filter((e) => e.type === "hostile" && e.position.distanceTo(me) < 16)
+    .map((e) => ({ type: e.name, distance: Math.round(e.position.distanceTo(me)) }));
+  return {
+    position: pos(me), vie: bot.health, faim: bot.food, dimension: bot.game.dimension,
+    inventaire: [...inventory].map(([objet, nombre]) => ({ objet, nombre })),
+    joueurs: players, blocs_proches: Object.fromEntries(nearby), dangers: hostile,
+  };
+}
+
+async function goTo(bot, goal, ms) {
+  try { await within(bot.pathfinder.goto(goal), ms, "Trajet trop long"); }
+  catch (e) { bot.pathfinder.stop(); throw e instanceof Failure ? e : new Failure("Chemin impossible : " + e.message); }
+}
+
+async function mine(bot, args) {
+  const name = itemName(text(args, "bloc"));
+  const wanted = args.nombre === undefined || args.nombre === "" ? 1 : num(args, "nombre", 1, 16);
+  const type = bot.registry.blocksByName[name];
+  if (!type) throw new Failure(`Bloc inconnu : ${name}`);
+  let done = 0;
+  for (let i = 0; i < wanted; i++) {
+    const at = bot.findBlock({ matching: type.id, maxDistance: 32 });
+    if (!at) break;
+    await goTo(bot, new goals.GoalLookAtBlock(at.position, bot.world), 45_000);
+    const tool = bot.pathfinder.bestHarvestTool(at);
+    if (tool) await bot.equip(tool, "hand");
+    if (!at.canHarvest(bot.heldItem?.type ?? null)) throw new Failure(`Aucun outil adapté pour ${name}`);
+    await within(bot.dig(at), 30_000, "Minage trop long");
+    done++;
+  }
+  if (!done) throw new Failure(`Aucun bloc ${name} à moins de 32 blocs`);
+  await new Promise((r) => setTimeout(r, 800)); // ramassage des objets tombés
+  return { mine: done, bloc: name, position: pos(bot.entity.position) };
+}
+
+async function craft(bot, args) {
+  const name = itemName(text(args, "objet"));
+  const count = args.nombre === undefined || args.nombre === "" ? 1 : num(args, "nombre", 1, 64);
+  const item = bot.registry.itemsByName[name];
+  if (!item) throw new Failure(`Objet inconnu : ${name}`);
+  const table = bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 32 });
+  let recipe = bot.recipesFor(item.id, null, 1, null)[0];
+  if (!recipe && table) {
+    await goTo(bot, new goals.GoalNear(table.position.x, table.position.y, table.position.z, 2), 30_000);
+    recipe = bot.recipesFor(item.id, null, 1, table)[0];
+  }
+  if (!recipe) {
+    const any = bot.recipesAll(item.id, null, true)[0];
+    if (any?.requiresTable && !table) throw new Failure(`Il faut un établi à moins de 32 blocs pour fabriquer ${name}`);
+    throw new Failure(`Ingrédients manquants pour ${name}`);
+  }
+  const times = Math.ceil(count / recipe.result.count);
+  await within(bot.craft(recipe, times, recipe.requiresTable ? table : null), 30_000, "Fabrication trop longue");
+  return { fabrique: times * recipe.result.count, objet: name };
+}
+
+/** Ennemi à moins de `range` blocs, s'il y en a un. */
+function threat(bot, range = 8) {
+  const me = bot.entity.position;
+  return Object.values(bot.entities)
+    .filter((e) => e.type === "hostile" && e.position.distanceTo(me) < range)
+    .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))[0];
+}
+
+/** Garde : une action qui bouge le bot s'arrête dès qu'un ennemi approche (point d'arrêt). */
+async function guarded(bot, work) {
+  const near = threat(bot);
+  if (near) throw new Failure(`Danger : ${near.name} à ${Math.round(near.position.distanceTo(bot.entity.position))} blocs, action refusée`);
+  let seen;
+  const watch = setInterval(() => {
+    const t = threat(bot);
+    if (t && !seen) { seen = t; bot.pathfinder.stop(); bot.clearControlStates(); bot.stopDigging?.(); }
+  }, 300);
+  try { return await work(); }
+  catch (e) { if (!seen) throw e; }
+  finally { clearInterval(watch); }
+  throw new Failure(`Danger : ${seen.name} approche, action arrêtée`);
+}
+
+async function run(bot, op, args) {
+  if (op.startsWith("key:")) return guarded(bot, () => press(bot, op.slice(4), args));
+  if (["goto", "mine", "craft"].includes(op)) return guarded(bot, () => act(bot, op, args));
+  return act(bot, op, args);
+}
+
+async function act(bot, op, args) {
+  switch (op) {
+    case "observe": return observe(bot);
+    case "goto": {
+      const x = num(args, "x"), y = num(args, "y", -64, 320), z = num(args, "z");
+      await goTo(bot, new goals.GoalNear(x, y, z, 1), 90_000);
+      return { arrive: true, position: pos(bot.entity.position) };
+    }
+    case "mine": return mine(bot, args);
+    case "craft": return craft(bot, args);
+    case "clic_gauche": return leftClick(bot);
+    case "clic_droit": return rightClick(bot);
+    case "objet_en_main": return slot(bot, args);
+    case "regarder": return look(bot, args);
+    case "chat": { const m = text(args, "message").slice(0, 240); bot.chat(m); return { envoye: true }; }
+    case "stop":
+      bot.pathfinder.stop(); bot.clearControlStates(); bot.stopDigging?.();
+      return { arrete: true, position: pos(bot.entity.position) };
+    default: throw new Failure("Opération inconnue");
+  }
+}
+
+/** Commandes d'administration du serveur jamais proposées : elles pourraient vous enfermer dehors ou l'arrêter. */
+const HIDDEN = new Set(["stop", "op", "deop", "ban", "ban-ip", "pardon", "pardon-ip", "whitelist", "kick", "save-off", "transfer", "debug", "jfr", "perf"]);
+
+/**
+ * Commandes que le serveur autorise au bot (liste envoyée à la connexion), avec quelques
+ * exemples d'usage tirés de l'arbre : [{nom, usages}]. Un bot opérateur en voit beaucoup plus.
+ */
+export function commands(bot) {
+  const tree = bot?.commandTree;
+  if (!tree) return [];
+  const nodes = tree.nodes;
+  const label = (n) => n.flags.command_node_type === 1 ? n.extraNodeData.name : `<${n.extraNodeData.name}>`;
+  const out = [];
+  for (const i of nodes[tree.rootIndex].children) {
+    const top = nodes[i];
+    if (top?.flags.command_node_type !== 1) continue;
+    const nom = top.extraNodeData.name;
+    if (HIDDEN.has(nom) || !/^[a-z0-9_-]{1,40}$/.test(nom)) continue;
+    const usages = [];
+    const walk = (idx, path, depth) => {
+      if (usages.length >= 8) return;
+      const n = nodes[idx];
+      const here = [...path, label(n)];
+      if (n.flags.has_command) usages.push(here.join(" "));
+      if (n.flags.has_redirect_node || depth >= 4) { if (n.children.length || n.flags.has_redirect_node) usages.push(here.join(" ") + " …"); return; }
+      for (const c of n.children) walk(c, here, depth + 1);
+    };
+    walk(i, [], 0);
+    out.push({ nom, usages: [...new Set(usages)].slice(0, 8) });
+  }
+  return out.sort((a, b) => a.nom.localeCompare(b.nom));
+}
+
+/** Lance « /commande arguments » et renvoie ce que le serveur répond dans les 1,5 s. */
+async function command(bot, nom, args) {
+  if (HIDDEN.has(nom) || !commands(bot).some((c) => c.nom === nom)) throw new Failure(`Commande /${nom} non autorisée pour le bot`);
+  const rest = typeof args.arguments === "string" ? args.arguments.trim() : args.arguments === undefined ? "" : String(args.arguments);
+  if (rest.length > 200 || /[\r\n]/.test(rest)) throw new Failure("Arguments trop longs ou sur plusieurs lignes");
+  const line = `/${nom}${rest ? " " + rest : ""}`;
+  const reponse = [];
+  const listen = (msg, position) => { if (position !== "chat") reponse.push(String(msg).slice(0, 300)); };
+  bot.on("messagestr", listen);
+  try {
+    bot.chat(line);
+    await new Promise((r) => setTimeout(r, 1500));
+  } finally { bot.off("messagestr", listen); }
+  return { commande: line, reponse: reponse.slice(0, 20) };
+}
+
+/** Libellés des touches du joueur ; la liste elle-même vient du bot (bot.controlState). */
+const KEY_LABELS = { forward: "Avancer", back: "Reculer", left: "Aller à gauche", right: "Aller à droite", jump: "Sauter", sprint: "Sprinter", sneak: "S'accroupir" };
+const KEYS = Object.keys(KEY_LABELS);
+
+/** Touches du joueur : celles du bot s'il est connecté, sinon les touches de base de Minecraft. */
+function keys(bot) { return bot ? Object.keys(bot.controlState) : KEYS; }
+
+/** Appuie sur une touche pendant `duree` ms (5 s au plus), puis la relâche. */
+async function press(bot, key, args) {
+  if (!(key in bot.controlState)) throw new Failure(`Touche inconnue : ${key}`);
+  const ms = args.duree === undefined || args.duree === "" ? 500 : num(args, "duree", 50, 5000);
+  bot.setControlState(key, true);
+  try { await new Promise((r) => setTimeout(r, ms)); } finally { bot.setControlState(key, false); }
+  return { touche: key, duree: ms, position: pos(bot.entity.position) };
+}
+
+/** Clic gauche : frappe ce que le joueur vise (créature) ou casse le bloc visé. */
+async function leftClick(bot) {
+  const target = bot.entityAtCursor?.(4);
+  if (target) { bot.attack(target); return { clic: "gauche", frappe: target.name ?? target.username ?? target.type }; }
+  const block = bot.blockAtCursor(5);
+  if (!block || block.name === "air") { bot.swingArm(); return { clic: "gauche", vise: "rien" }; }
+  await within(bot.dig(block), 30_000, "Bloc trop long à casser");
+  return { clic: "gauche", casse: block.name, position: pos(block.position) };
+}
+
+/** Clic droit : utilise le bloc visé (porte, coffre, établi), pose le bloc tenu, ou utilise l'objet en main. */
+async function rightClick(bot) {
+  const block = bot.blockAtCursor(5);
+  const held = bot.heldItem;
+  if (block && block.name !== "air") {
+    if (held && bot.registry.blocksByName[held.name]) {
+      const face = new Vec3(0, 1, 0);
+      await within(bot.placeBlock(block, face), 5_000, "Pose impossible");
+      return { clic: "droit", pose: held.name, position: pos(block.position.plus(face)) };
+    }
+    await bot.activateBlock(block);
+    return { clic: "droit", utilise: block.name };
+  }
+  bot.activateItem();
+  await new Promise((r) => setTimeout(r, 1600)); // manger, boire, tirer à l'arc
+  bot.deactivateItem();
+  return { clic: "droit", objet: held?.name ?? "main vide" };
+}
+
+/** Molette ou touches 1 à 9 : choisit l'objet en main. */
+function slot(bot, args) {
+  const n = num(args, "case", 1, 9);
+  bot.setQuickBarSlot(n - 1);
+  return { case: n, en_main: bot.heldItem?.name ?? "rien" };
+}
+
+/** Souris : tourne la tête de `gauche_droite` et `haut_bas` degrés. */
+async function look(bot, args) {
+  const dx = args.gauche_droite === undefined || args.gauche_droite === "" ? 0 : num(args, "gauche_droite", -360, 360);
+  const dy = args.haut_bas === undefined || args.haut_bas === "" ? 0 : num(args, "haut_bas", -180, 180);
+  const rad = Math.PI / 180;
+  const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, bot.entity.pitch - dy * rad));
+  await bot.look(bot.entity.yaw - dx * rad, pitch, true);
+  const b = bot.blockAtCursor(5);
+  return { vise: b?.name ?? "rien" };
+}
+
+/** Bot connecté s'il l'est déjà ou se connecte vite ; sinon rien (la liste des outils n'attend pas). */
+async function botIfReachable(ms) {
+  try { return await within(botFor(SERVER), ms, "lent"); } catch { return null; }
+}
+
+function authorized(req, url) {
+  const raw = (req.headers.authorization ?? "").replace(/^Bearer /, "") || url.searchParams.get("key") || "";
+  const given = Buffer.from(raw);
+  const expected = Buffer.from(TOKEN);
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function send(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(body));
+}
+
+const value = z.union([z.number(), z.string()]);
+/** Les outils du bot. readOnlyHint : Observer et Stop partent directement, le reste est marqué comme une action (les clients qui le gèrent demandent validation). */
+const TOOLS = [
+  ["observer", "Observer", "Position, vie, inventaire, blocs utiles et ennemis proches du bot.", {}, true, "observe"],
+  ["aller", "Aller à", "Le bot marche jusqu'aux coordonnées x, y, z (90 s au plus). S'arrête si un ennemi approche.",
+    { x: value, y: value, z: value }, false, "goto"],
+  ["miner", "Miner", "Le bot casse des blocs d'un type (ex. oak_log) à moins de 32 blocs et ramasse ce qui tombe. S'arrête si un ennemi approche.",
+    { bloc: z.string(), nombre: value.optional() }, false, "mine"],
+  ["fabriquer", "Fabriquer", "Le bot fabrique un objet (ex. wooden_pickaxe) avec son inventaire, à l'établi s'il en faut un. S'arrête si un ennemi approche.",
+    { objet: z.string(), nombre: value.optional() }, false, "craft"],
+  ["parler", "Parler", "Le bot écrit un message dans le chat du jeu.", { message: z.string() }, false, "chat"],
+  ["stop", "Stop", "Arrête tout de suite ce que fait le bot.", {}, true, "stop"],
+  // La souris du joueur.
+  ["clic_gauche", "Clic gauche", "Comme le clic gauche du joueur : frappe la créature visée ou casse le bloc visé.", {}, false, "clic_gauche"],
+  ["clic_droit", "Clic droit", "Comme le clic droit : utilise le bloc visé (porte, coffre…), pose le bloc tenu, ou utilise l'objet en main (manger, arc…).", {}, false, "clic_droit"],
+  ["objet_en_main", "Objet en main", "Comme les touches 1 à 9 : prend en main l'objet de cette case de la barre.", { case: value }, false, "objet_en_main"],
+  ["regarder", "Regarder", "Comme la souris : tourne la tête (degrés ; gauche_droite positif = à gauche, haut_bas positif = vers le haut).", { gauche_droite: value.optional(), haut_bas: value.optional() }, false, "regarder"],
+];
+
+/** Exécute une opération du bot et la met en forme MCP (erreur lisible si ça échoue). */
+function tool(op) {
+  return async (args) => {
+    try {
+      const bot = await botFor(SERVER);
+      const result = await run(bot, op, args ?? {});
+      return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+    } catch (e) {
+      return { isError: true, content: [{ type: "text", text: e instanceof Failure ? e.message : "Erreur du bot : " + e.message }] };
+    }
+  };
+}
+
+async function mcpServer() {
+  const server = new McpServer({ name: "minecraft", title: "Minecraft", version: "0.3.0" });
+  for (const [name, title, description, inputSchema, readOnly, op] of TOOLS) {
+    server.registerTool(name, { title, description, inputSchema, annotations: { title, readOnlyHint: readOnly } }, tool(op));
+  }
+  const bot = await botIfReachable(10_000);
+  // Une carte par touche du joueur (la liste vient du bot), comme une manette.
+  for (const key of keys(bot)) {
+    const title = KEY_LABELS[key] ?? key;
+    server.registerTool("touche_" + key, {
+      title,
+      description: `Comme la touche « ${title} » du joueur : appuyée pendant « duree » millisecondes (500 par défaut, 5000 au plus). S'arrête si un ennemi approche.`,
+      inputSchema: { duree: value.optional() },
+      annotations: { title, readOnlyHint: false },
+    }, tool("key:" + key));
+  }
+  // Une carte par commande du jeu que le serveur autorise au bot (validation à chaque fois).
+  for (const c of commands(bot)) {
+    const title = "/" + c.nom;
+    const description = `Lance la commande ${title} dans le jeu et renvoie la réponse du serveur. Usages : ${c.usages.join(" · ") || title}`;
+    server.registerTool("commande_" + c.nom, {
+      title, description,
+      inputSchema: { arguments: z.string().optional().describe("Ce qui suit la commande, ex. « set day » pour /time") },
+      annotations: { title, readOnlyHint: false },
+    }, async (args) => {
+      try {
+        const b = await botFor(SERVER);
+        const result = await command(b, c.nom, args ?? {});
+        return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+      } catch (e) {
+        return { isError: true, content: [{ type: "text", text: e instanceof Failure ? e.message : "Erreur du bot : " + e.message }] };
+      }
+    });
+  }
+  return server;
+}
+
+export const app = http.createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", "http://connecteur");
+  if (req.method === "GET" && url.pathname === "/health") return send(res, 200, { ok: true, bot: bots.size > 0 });
+  if (url.pathname !== "/mcp") return send(res, 404, { erreur: "Introuvable" });
+  if (!authorized(req, url)) return send(res, 401, { erreur: "Clé refusée" });
+  if (req.method !== "POST") return send(res, 405, { erreur: "POST attendu" });
+  let body = "";
+  for await (const chunk of req) { body += chunk; if (body.length > 64_000) return send(res, 413, { erreur: "Trop volumineux" }); }
+  let parsed;
+  try { parsed = JSON.parse(body || "null"); } catch { return send(res, 400, { erreur: "JSON invalide" }); }
+  const server = await mcpServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  res.on("close", () => { transport.close(); server.close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, parsed);
+  } catch (e) {
+    if (!res.headersSent) send(res, 500, { erreur: e.message });
+  }
+});
+
+if (process.argv[1]?.endsWith("server.mjs")) {
+  app.listen(PORT, "0.0.0.0", () => console.log(`Connecteur Minecraft (MCP) prêt sur le port ${PORT}, bot ${SERVER.nom} → ${SERVER.hote}:${SERVER.port} (Minecraft ${VERSION})`));
+}
