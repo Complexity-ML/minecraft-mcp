@@ -45,7 +45,11 @@ async function botFor(s) {
       const moves = new Movements(bot);
       moves.canDig = true;
       moves.allow1by1towers = false;
+      // Prudence : pas de sauts risqués, pas de chute de plus de 3 blocs (la lave est déjà évitée).
+      moves.allowParkour = false;
+      moves.maxDropDown = 3;
       bot.pathfinder.setMovements(moves);
+      startInstincts(bot);
       entry.ready = true;
       resolve(bot);
     });
@@ -95,6 +99,9 @@ function observe(bot) {
     position: pos(me), vie: bot.health, faim: bot.food, dimension: bot.game.dimension,
     inventaire: [...inventory].map(([objet, nombre]) => ({ objet, nombre })),
     joueurs: players, blocs_proches: Object.fromEntries(nearby), dangers: hostile,
+    nuit: bot.time ? bot.time.timeOfDay >= 13000 && bot.time.timeOfDay < 23000 : null,
+    arme: weapon(bot)?.name ?? null,
+    dernier_reflexe: bot.lastInstinct ?? null,
   };
 }
 
@@ -145,27 +152,140 @@ async function craft(bot, args) {
   return { fabrique: times * recipe.result.count, objet: name };
 }
 
-/** Ennemi à moins de `range` blocs, s'il y en a un. */
+/** Ennemi le plus proche à moins de `range` blocs. */
 function threat(bot, range = 8) {
   const me = bot.entity.position;
   return Object.values(bot.entities)
-    .filter((e) => e.type === "hostile" && e.position.distanceTo(me) < range)
+    .filter((e) => e.type === "hostile" && e.isValid !== false && e.position.distanceTo(me) < range)
     .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))[0];
 }
 
-/** Garde : une action qui bouge le bot s'arrête dès qu'un ennemi approche (point d'arrêt). */
+// ——— Instincts : éviter les incidents plutôt que s'arrêter dessus. ———
+// Toujours actifs, même sans carte en cours : s'équiper quand un ennemi est en vue, combattre s'il
+// peut gagner, fuir sinon (et toujours devant un creeper), manger avant d'avoir faim.
+
+/** Ennemis qu'on ne combat jamais : on s'en éloigne. */
+const AVOID = new Set(["creeper", "warden", "enderman", "ravager", "evoker", "vindicator", "elder_guardian", "wither", "ender_dragon", "piglin_brute", "breeze"]);
+const TIERS = ["netherite", "diamond", "iron", "stone", "golden", "wooden"];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Meilleure arme de l'inventaire (épée puis hache, du meilleur matériau au moins bon). */
+export function weapon(bot) {
+  const items = bot.inventory.items();
+  for (const kind of ["sword", "axe"]) for (const t of TIERS) {
+    const it = items.find((i) => i.name === `${t}_${kind}`);
+    if (it) return it;
+  }
+  return null;
+}
+
+/** Peut-il battre cet ennemi ? Jamais les dangereux ; sinon il faut assez de vie (moins s'il est armé). */
+export function canWin(bot, enemy) {
+  if (AVOID.has(enemy.name)) return false;
+  const others = Object.values(bot.entities).filter((e) => e !== enemy && e.type === "hostile" && e.position.distanceTo(bot.entity.position) < 10).length;
+  if (others >= 2) return false;
+  return bot.health >= (weapon(bot) ? 8 : 14);
+}
+
+function note(bot, event) { bot.lastInstinct = { ...event, vie: Math.round(bot.health), quand: new Date().toISOString() }; }
+
+/** Combat : suit l'ennemi et frappe au rythme de l'arme ; fuit si la vie baisse trop. */
+async function fight(bot, enemy) {
+  const w = weapon(bot);
+  if (w && bot.heldItem?.name !== w.name) await bot.equip(w, "hand").catch(() => {});
+  bot.pathfinder.setGoal(new goals.GoalFollow(enemy, 1.5), true);
+  const end = Date.now() + 20_000;
+  try {
+    while (enemy.isValid !== false && bot.entities[enemy.id] && Date.now() < end) {
+      if (bot.health < 6) return flee(bot, enemy, "vie basse pendant le combat");
+      if (enemy.position.distanceTo(bot.entity.position) < 3.2) {
+        await bot.lookAt(enemy.position.offset(0, (enemy.height ?? 1.6) * 0.8, 0), true);
+        bot.attack(enemy);
+      }
+      await sleep(650);
+    }
+  } finally { bot.pathfinder.setGoal(null); }
+  const won = !bot.entities[enemy.id] || enemy.isValid === false;
+  return { issue: won ? "vaincu" : "combat abandonné", ennemi: enemy.name };
+}
+
+/** Fuite : court à l'opposé jusqu'à être à 18 blocs (15 s au plus). */
+async function flee(bot, enemy, why = "trop dangereux") {
+  bot.pathfinder.setGoal(new goals.GoalInvert(new goals.GoalFollow(enemy, 18)), true);
+  bot.setControlState("sprint", true);
+  const end = Date.now() + 15_000;
+  try {
+    while (bot.entities[enemy.id] && enemy.position.distanceTo(bot.entity.position) < 18 && Date.now() < end) await sleep(300);
+  } finally { bot.pathfinder.setGoal(null); bot.setControlState("sprint", false); }
+  const far = !bot.entities[enemy.id] || enemy.position.distanceTo(bot.entity.position) >= 18;
+  return { issue: far ? "à l'abri" : "poursuivi", ennemi: enemy.name, raison: why };
+}
+
+/** Réagit à un ennemi proche : combat ou fuite. Une seule réaction à la fois. */
+function survive(bot, enemy) {
+  if (bot.reflex) return bot.reflex;
+  bot.pathfinder.stop(); bot.stopDigging?.(); bot.clearControlStates();
+  bot.reflex = (async () => {
+    const creeper = enemy.name === "creeper";
+    const result = !creeper && canWin(bot, enemy) ? await fight(bot, enemy) : await flee(bot, enemy, creeper ? "creeper" : "trop dangereux");
+    note(bot, result);
+    return result;
+  })().catch((e) => { const r = { issue: "réaction ratée : " + e.message, ennemi: enemy.name }; note(bot, r); return r; })
+    .finally(() => { bot.reflex = null; });
+  return bot.reflex;
+}
+
+const FOODS = ["cooked_beef", "cooked_porkchop", "cooked_mutton", "cooked_chicken", "cooked_salmon", "cooked_cod", "bread", "baked_potato", "golden_carrot", "carrot", "apple", "sweet_berries", "melon_slice", "cookie", "potato", "beef", "porkchop", "mutton", "chicken"];
+
+/** Surveillance permanente (toutes les 400 ms). */
+function startInstincts(bot) {
+  let eating = false;
+  const timer = setInterval(async () => {
+    if (!bot.entity || bot.reflex) return;
+    const near = threat(bot, 16);
+    if (near) {
+      const d = near.position.distanceTo(bot.entity.position);
+      // Un ennemi en vue : arme en main d'avance.
+      const w = weapon(bot);
+      if (w && bot.heldItem?.name !== w.name && !bot.busy) bot.equip(w, "hand").catch(() => {});
+      if (d < (near.name === "creeper" ? 10 : 8)) survive(bot, near);
+      return;
+    }
+    // Manger avant d'avoir faim, quand il ne fait rien d'autre.
+    if (!eating && !bot.busy && bot.food <= 14) {
+      const food = FOODS.map((n) => bot.inventory.items().find((i) => i.name === n)).find(Boolean);
+      if (!food) return;
+      eating = true;
+      try { await bot.equip(food, "hand"); await bot.consume(); note(bot, { issue: "a mangé", objet: food.name }); }
+      catch { /* interrompu */ }
+      finally { eating = false; }
+    }
+  }, 400);
+  bot.once("end", () => clearInterval(timer));
+}
+
+/**
+ * Une action qui bouge le bot passe après les instincts : si un ennemi le force à combattre ou à fuir
+ * pendant l'action, l'action reprend une fois le calme revenu ; sinon la carte échoue avec la raison.
+ */
 async function guarded(bot, work) {
-  const near = threat(bot);
-  if (near) throw new Failure(`Danger : ${near.name} à ${Math.round(near.position.distanceTo(bot.entity.position))} blocs, action refusée`);
-  let seen;
-  const watch = setInterval(() => {
-    const t = threat(bot);
-    if (t && !seen) { seen = t; bot.pathfinder.stop(); bot.clearControlStates(); bot.stopDigging?.(); }
-  }, 300);
-  try { return await work(); }
-  catch (e) { if (!seen) throw e; }
-  finally { clearInterval(watch); }
-  throw new Failure(`Danger : ${seen.name} approche, action arrêtée`);
+  if (bot.reflex) await bot.reflex;
+  bot.busy = true;
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const before = bot.lastInstinct;
+      try {
+        return await work();
+      } catch (e) {
+        if (bot.reflex) await bot.reflex;
+        const event = bot.lastInstinct;
+        if (event === before || !event?.ennemi) throw e;        // pas d'ennemi en cause : vraie erreur
+        const calm = !threat(bot, 16) && bot.health >= 8;
+        if (attempt === 0 && calm) continue;                    // ennemi réglé : on reprend
+        throw new Failure(`Ennemi ${event.ennemi} : ${event.issue} (vie ${event.vie}/20) — action interrompue`);
+      }
+    }
+  } finally { bot.busy = false; }
 }
 
 async function run(bot, op, args) {
@@ -329,11 +449,11 @@ const value = z.union([z.number(), z.string()]);
 /** Les outils du bot. readOnlyHint : Observer et Stop partent directement, le reste est marqué comme une action (les clients qui le gèrent demandent validation). */
 const TOOLS = [
   ["observer", "Observer", "Position, vie, inventaire, blocs utiles et ennemis proches du bot.", {}, true, "observe"],
-  ["aller", "Aller à", "Le bot marche jusqu'aux coordonnées x, y, z (90 s au plus). S'arrête si un ennemi approche.",
+  ["aller", "Aller à", "Le bot marche jusqu'aux coordonnées x, y, z (90 s au plus). Si un ennemi approche, il se défend ou fuit, puis reprend.",
     { x: value, y: value, z: value }, false, "goto"],
-  ["miner", "Miner", "Le bot casse des blocs d'un type (ex. oak_log) à moins de 32 blocs et ramasse ce qui tombe. S'arrête si un ennemi approche.",
+  ["miner", "Miner", "Le bot casse des blocs d'un type (ex. oak_log) à moins de 32 blocs et ramasse ce qui tombe. Si un ennemi approche, il se défend ou fuit, puis reprend.",
     { bloc: z.string(), nombre: value.optional() }, false, "mine"],
-  ["fabriquer", "Fabriquer", "Le bot fabrique un objet (ex. wooden_pickaxe) avec son inventaire, à l'établi s'il en faut un. S'arrête si un ennemi approche.",
+  ["fabriquer", "Fabriquer", "Le bot fabrique un objet (ex. wooden_pickaxe) avec son inventaire, à l'établi s'il en faut un. Si un ennemi approche, il se défend ou fuit, puis reprend.",
     { objet: z.string(), nombre: value.optional() }, false, "craft"],
   ["parler", "Parler", "Le bot écrit un message dans le chat du jeu.", { message: z.string() }, false, "chat"],
   ["stop", "Stop", "Arrête tout de suite ce que fait le bot.", {}, true, "stop"],
@@ -368,7 +488,7 @@ async function mcpServer() {
     const title = KEY_LABELS[key] ?? key;
     server.registerTool("touche_" + key, {
       title,
-      description: `Comme la touche « ${title} » du joueur : appuyée pendant « duree » millisecondes (500 par défaut, 5000 au plus). S'arrête si un ennemi approche.`,
+      description: `Comme la touche « ${title} » du joueur : appuyée pendant « duree » millisecondes (500 par défaut, 5000 au plus). Si un ennemi approche, il se défend ou fuit, puis reprend.`,
       inputSchema: { duree: value.optional() },
       annotations: { title, readOnlyHint: false },
     }, tool("key:" + key));

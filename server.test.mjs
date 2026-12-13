@@ -23,3 +23,26 @@ test("une entrée par commande, avec ses usages, sans les commandes d'administra
   assert.deepEqual(list[1].usages, ["weather clear"]);
   assert.deepEqual(commands({ commandTree: null }), []);
 });
+
+const { weapon, canWin } = await import("./server.mjs");
+const fakeBot = (health, items, others = []) => {
+  const me = { position: { distanceTo: () => 0 } };
+  const near = { position: { distanceTo: () => 3 } };
+  return { health, inventory: { items: () => items.map((name) => ({ name })) }, entity: me,
+    entities: Object.fromEntries(others.map((n, i) => [i, { ...near, name: n, type: "hostile" }])) };
+};
+const zombie = { name: "zombie", position: { distanceTo: () => 3 } };
+
+test("arme : la meilleure épée, sinon une hache", () => {
+  assert.equal(weapon(fakeBot(20, ["stone_sword", "iron_sword", "diamond_axe"])).name, "iron_sword");
+  assert.equal(weapon(fakeBot(20, ["wooden_axe"])).name, "wooden_axe");
+  assert.equal(weapon(fakeBot(20, ["dirt"])), null);
+});
+
+test("combattre seulement s'il peut gagner", () => {
+  assert.equal(canWin(fakeBot(20, []), zombie), true);
+  assert.equal(canWin(fakeBot(10, []), zombie), false, "sans arme il faut 14 de vie");
+  assert.equal(canWin(fakeBot(10, ["iron_sword"]), zombie), true);
+  assert.equal(canWin(fakeBot(20, ["diamond_sword"]), { ...zombie, name: "creeper" }), false, "jamais un creeper");
+  assert.equal(canWin(fakeBot(20, ["diamond_sword"], ["zombie", "skeleton"]), zombie), false, "pas contre un groupe");
+});
